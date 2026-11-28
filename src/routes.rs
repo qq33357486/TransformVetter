@@ -676,6 +676,20 @@ impl ApiError {
             .with_source_format(source_format)
             .with_moderation_details(moderation_details)
     }
+
+    /// 存疑(divert)请求的拒答:TV 不做路由,把请求原样交还给调用方,由它去走
+    /// 备选路线。状态码取 503——new-api 的默认重试范围含 500-503,且不在
+    /// 自动禁用渠道的 401 之列;400 不会被重试,401 会让渠道被自动禁用。
+    /// 错误码不能以 "channel:" 开头(new-api 视为渠道级故障)。
+    pub(crate) const MODERATION_DECLINED_MESSAGE: &'static str =
+        "This channel is unable to serve this request";
+
+    pub(crate) fn moderation_declined(source_format: Option<impl Into<String>>) -> Self {
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, Self::MODERATION_DECLINED_MESSAGE)
+            .with_code("MODERATION_UNAVAILABLE")
+            .with_error_type("moderation_error")
+            .with_source_format(source_format)
+    }
 }
 
 impl IntoResponse for ApiError {
@@ -774,6 +788,22 @@ mod tests {
         assert_eq!(payload["error"]["type"], "moderation_error");
         assert_eq!(payload["error"]["source_format"], "openai_chat");
         assert_eq!(payload["error"]["moderation_details"]["source"], "hashlinear_model");
+    }
+
+    #[tokio::test]
+    async fn moderation_declined_is_retryable_by_the_caller() {
+        let response = ApiError::moderation_declined(Some("claude_chat")).into_response();
+
+        // new-api 默认重试 500-503、不重试 400、401 会自动禁用渠道
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let body = to_bytes(response.into_body()).await.expect("body bytes");
+        let payload: Value = serde_json::from_slice(&body).expect("json body");
+        let code = payload["error"]["code"].as_str().expect("code");
+        assert!(!code.starts_with("channel:"), "{code}");
+        assert_eq!(payload["error"]["type"], "moderation_error");
+        assert_eq!(payload["error"]["source_format"], "claude_chat");
+        assert!(payload["error"].get("moderation_details").is_none());
     }
 
     #[tokio::test]

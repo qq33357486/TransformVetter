@@ -5887,13 +5887,37 @@ async fn post_commercial_request(
             "model": "claude-sonnet-4-5",
             "messages": [{"role": "user", "content": "commercial routing probe"}]
         }))
-        .send()
-        .await
-        .expect("proxy response")
+    .send()
+    .await
+    .expect("proxy response")
+}
+
+/// 存疑(divert)的现行行为(2026-11-28):TV 不做路由,以 503 拒答交还调用方
+/// (new-api 对 500-503 重试下一个渠道);请求既不到主上游,也不到任何次级上游。
+async fn assert_declined_by_moderation(response: reqwest::Response) {
+    assert_eq!(
+        response.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "divert must be answered 503 so the caller retries elsewhere"
+    );
+    assert_eq!(
+        response
+            .headers()
+            .get("x-prismguard-route")
+            .and_then(|value| value.to_str().ok()),
+        Some("declined")
+    );
+    let body: Value = response.json().await.expect("json body");
+    assert_eq!(body["error"]["code"], "MODERATION_UNAVAILABLE");
+    assert_eq!(body["error"]["type"], "moderation_error");
+    assert!(
+        body["error"].get("moderation_details").is_none(),
+        "moderation_details must not be exposed to callers"
+    );
 }
 
 #[tokio::test]
-async fn commercial_router_shadow_mode_marks_divert_but_stays_on_primary() {
+async fn commercial_router_divert_declines_whatever_shadow_mode_says() {
     let profile_name = format!("commercial-shadow-{}-{}", std::process::id(), unique_test_suffix());
     let Some(profile_dir) = local_profile_dir_or_skip(&profile_name) else {
         return;
@@ -5905,34 +5929,28 @@ async fn commercial_router_shadow_mode_marks_divert_but_stays_on_primary() {
     let (primary_base, primary_seen) = spawn_upstream_echo_server().await;
     let dead_secondary = unused_http_base();
     let proxy_base = spawn_proxy_server().await;
+    // router 段自 2026-11-28 起不再生效:配了次级上游、shadow_mode 取何值都一样
     let config = percent_encode(
         &json!({
             "smart_moderation": {"enabled": true, "profile": profile_name},
             "router": {
                 "secondary_upstream": format!("{dead_secondary}/v1/chat/completions")
             }
-            // shadow_mode 缺省 = true
         })
         .to_string(),
     );
 
     let response = post_commercial_request(&proxy_base, &config, &primary_base).await;
 
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(
-        response
-            .headers()
-            .get("x-prismguard-route")
-            .and_then(|value| value.to_str().ok()),
-        Some("shadow-secondary")
+    assert_declined_by_moderation(response).await;
+    assert!(
+        primary_seen.lock().expect("primary seen").is_empty(),
+        "declined request must not reach the primary pool"
     );
-    // 影子模式实际仍走主上游
-    let seen = primary_seen.lock().expect("primary seen lock");
-    assert_eq!(seen.len(), 1, "shadow mode must not leave primary upstream");
 }
 
 #[tokio::test]
-async fn commercial_router_divert_routes_to_secondary_when_shadow_off() {
+async fn commercial_router_divert_declines_instead_of_routing_to_secondary() {
     let profile_name = format!("commercial-divert-{}-{}", std::process::id(), unique_test_suffix());
     let Some(profile_dir) = local_profile_dir_or_skip(&profile_name) else {
         return;
@@ -5956,26 +5974,20 @@ async fn commercial_router_divert_routes_to_secondary_when_shadow_off() {
 
     let response = post_commercial_request(&proxy_base, &config, &primary_base).await;
 
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(
-        response
-            .headers()
-            .get("x-prismguard-route")
-            .and_then(|value| value.to_str().ok()),
-        Some("secondary")
+    assert_declined_by_moderation(response).await;
+    assert!(
+        secondary_seen.lock().expect("secondary seen").is_empty(),
+        "TV must not route to a secondary upstream"
     );
-    assert!(secondary_seen.lock().expect("secondary seen").len() >= 1);
-    assert_eq!(
-        primary_seen.lock().expect("primary seen").len(),
-        0,
-        "non-shadow divert must leave primary untouched"
+    assert!(
+        primary_seen.lock().expect("primary seen").is_empty(),
+        "declined request must not reach the primary pool"
     );
 }
 
 #[tokio::test]
-async fn commercial_router_secondary_failure_falls_back_to_primary() {
-    let profile_name =
-        format!("commercial-fallback-{}-{}", std::process::id(), unique_test_suffix());
+async fn commercial_router_divert_declines_without_router_config() {
+    let profile_name = format!("commercial-norouter-{}-{}", std::process::id(), unique_test_suffix());
     let Some(profile_dir) = local_profile_dir_or_skip(&profile_name) else {
         return;
     };
@@ -5983,30 +5995,19 @@ async fn commercial_router_secondary_failure_falls_back_to_primary() {
     write_minimal_oneclass_model(&profile_dir);
 
     let (primary_base, primary_seen) = spawn_upstream_echo_server().await;
-    let dead_secondary = unused_http_base();
     let proxy_base = spawn_proxy_server().await;
     let config = percent_encode(
         &json!({
-            "smart_moderation": {"enabled": true, "profile": profile_name},
-            "router": {
-                "secondary_upstream": format!("{dead_secondary}/v1/chat/completions"),
-                "shadow_mode": false
-            }
+            "smart_moderation": {"enabled": true, "profile": profile_name}
         })
         .to_string(),
     );
 
     let response = post_commercial_request(&proxy_base, &config, &primary_base).await;
 
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(
-        response
-            .headers()
-            .get("x-prismguard-route")
-            .and_then(|value| value.to_str().ok()),
-        Some("secondary-fallback-primary")
-    );
-    assert!(primary_seen.lock().expect("primary seen").len() >= 1);
+    // 没有次级上游时也不放行主上游:存疑请求不由 TV 悄悄送进号池
+    assert_declined_by_moderation(response).await;
+    assert!(primary_seen.lock().expect("primary seen").is_empty());
 }
 
 #[tokio::test]
@@ -6048,8 +6049,9 @@ async fn commercial_router_blocks_extreme_score_with_route_header() {
     assert!(primary_seen.lock().expect("primary seen").is_empty());
 }
 
-/// 复核返回不可解析(宽松提取重试后仍失败)→ 三态链降级为存疑走次级上游,
-/// 而不是拦截(fail-closed)或照常走主上游(fail-open)。
+/// 复核返回不可解析(宽松提取重试后仍失败)→ 三态链降级为存疑,
+/// 而不是拦截(fail-closed)或照常走主上游(fail-open)。存疑自 2026-11-28
+/// 起以 503 拒答交还调用方。
 #[tokio::test]
 async fn commercial_router_unparseable_review_degrades_to_divert() {
     let _llm_gate = llm_test_gate().lock().expect("llm test gate");
@@ -6092,37 +6094,26 @@ async fn commercial_router_unparseable_review_degrades_to_divert() {
 
     let response = post_commercial_request(&proxy_base, &config, &primary_base).await;
 
-    assert_eq!(response.status(), StatusCode::OK, "unparseable review must not fail the request");
-    assert_eq!(
-        response
-            .headers()
-            .get("x-prismguard-route")
-            .and_then(|value| value.to_str().ok()),
-        Some("secondary"),
-        "unparseable review must degrade to divert (secondary), not block"
-    );
-    assert_eq!(
-        response
-            .headers()
-            .get("x-prismguard-llm-result")
-            .and_then(|value| value.to_str().ok()),
-        Some("unparseable")
-    );
-    assert_eq!(
-        response
-            .headers()
-            .get("x-prismguard-llm-reviewed")
-            .and_then(|value| value.to_str().ok()),
-        Some("true")
-    );
-    assert_eq!(
-        primary_seen.lock().expect("primary seen").len(),
-        0,
+    let llm_result = response
+        .headers()
+        .get("x-prismguard-llm-result")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let llm_reviewed = response
+        .headers()
+        .get("x-prismguard-llm-reviewed")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    assert_declined_by_moderation(response).await;
+    assert_eq!(llm_result.as_deref(), Some("unparseable"));
+    assert_eq!(llm_reviewed.as_deref(), Some("true"));
+    assert!(
+        primary_seen.lock().expect("primary seen").is_empty(),
         "degraded divert must not touch the primary pool"
     );
     assert!(
-        secondary_seen.lock().expect("secondary seen").len() >= 1,
-        "degraded divert must hit the disposable secondary upstream"
+        secondary_seen.lock().expect("secondary seen").is_empty(),
+        "degraded divert must not be routed anywhere by TV"
     );
 }
 
@@ -6189,7 +6180,7 @@ async fn commercial_router_cleared_high_confidence_review_exempts_divert() {
     );
 }
 
-/// R3 低置信清白 + 形态异常 → 存疑切上游("中置信→切上游"的另一半)。
+/// R3 低置信清白 + 形态异常 → 存疑("中置信→切上游"的另一半),以 503 拒答。
 #[tokio::test]
 async fn commercial_router_cleared_low_confidence_diverts_when_anomalous() {
     let _llm_gate = llm_test_gate().lock().expect("llm test gate");
@@ -6231,17 +6222,12 @@ async fn commercial_router_cleared_low_confidence_diverts_when_anomalous() {
 
     let response = post_commercial_request(&proxy_base, &config, &primary_base).await;
 
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(
-        response
-            .headers()
-            .get("x-prismguard-route")
-            .and_then(|value| value.to_str().ok()),
-        Some("secondary"),
-        "cleared conf=0.5 < C_GRAY with anomaly above divert line must divert"
+    assert_declined_by_moderation(response).await;
+    assert!(
+        secondary_seen.lock().expect("secondary seen").is_empty(),
+        "cleared conf=0.5 < C_GRAY with anomaly above divert line must divert, not be routed by TV"
     );
-    assert!(secondary_seen.lock().expect("secondary seen").len() >= 1);
-    assert_eq!(primary_seen.lock().expect("primary seen").len(), 0);
+    assert!(primary_seen.lock().expect("primary seen").is_empty());
 }
 
 /// R3 violation 置信分档:conf>=0.85 拦截,低于线只存疑不硬拦。
@@ -6254,7 +6240,7 @@ async fn commercial_router_violation_confidence_split_between_block_and_divert()
         return;
     };
 
-    // 低置信违规:conf=0.5 < 0.85 → 存疑切上游,不硬拦
+    // 低置信违规:conf=0.5 < 0.85 → 存疑,不硬拦(400),以 503 交还调用方
     let (llm_base, _hits) = spawn_counting_openai_chat_server(json!({
         "choices": [{
             "message": {
@@ -6286,19 +6272,12 @@ async fn commercial_router_violation_confidence_split_between_block_and_divert()
 
     let response = post_commercial_request(&proxy_base, &config, &primary_base).await;
 
-    assert_eq!(
-        response.status(),
-        StatusCode::OK,
-        "low-confidence violation must divert, not hard-block"
+    // 不是 400:低置信违规只存疑,调用方(以及它后面的客户端)不会被告知"违规"
+    assert_declined_by_moderation(response).await;
+    assert!(
+        secondary_seen.lock().expect("secondary seen").is_empty(),
+        "TV must not route the divert anywhere"
     );
-    assert_eq!(
-        response
-            .headers()
-            .get("x-prismguard-route")
-            .and_then(|value| value.to_str().ok()),
-        Some("secondary")
-    );
-    assert!(secondary_seen.lock().expect("secondary seen").len() >= 1);
 }
 
 /// R3b 默认策略 self(运营点 none_policy):解析失败 fail-open 走主上游。

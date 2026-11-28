@@ -156,9 +156,8 @@ fn parse_upstream_target(raw: &str) -> Result<UpstreamTarget, ApiError> {
 const ROUTE_HEADER: &str = "x-prismguard-route";
 const ROUTE_BLOCKED: &str = "blocked";
 const ROUTE_PRIMARY: &str = "primary";
-const ROUTE_SECONDARY: &str = "secondary";
-const ROUTE_SHADOW_SECONDARY: &str = "shadow-secondary";
 const ROUTE_SECONDARY_FALLBACK: &str = "secondary-fallback-primary";
+const ROUTE_DECLINED: &str = "declined";
 /// 客户面文案(2026-10-15 脱敏规范):响应体不携带内部 URL/库错误细节,细节只进服务端日志。
 const UPSTREAM_UNAVAILABLE_MSG: &str = "上游服务暂时不可用，请稍后重试";
 
@@ -308,7 +307,9 @@ async fn proxy_entry_with_cfg(
     }
     // 三态路由决策(oneclass 可用时接管 smart 层;不可用降级为现状决策链)
     let mut route_label: &'static str = ROUTE_PRIMARY;
-    let mut divert_to_secondary = false;
+    // 自 TV 不再路由起恒为 false(divert 分支已提前拒答);次级上游的转发代码
+    // 暂留不删,便于对照回滚
+    let divert_to_secondary = false;
     if smart_mod_enabled {
         let (moderation_format, moderation_text) = moderation_context
             .as_ref()
@@ -354,21 +355,22 @@ async fn proxy_entry_with_cfg(
                         .with_extra_headers(headers));
                     }
                     smart::ModerationRoute::Divert => {
-                        let secondary_ready = router_cfg
-                            .secondary_upstream
-                            .as_deref()
-                            .and_then(|raw| parse_upstream_target(raw).ok())
-                            .is_some();
-                        if !secondary_ready {
-                            // 未配置(或非法)次级上游:可用性优先,走主上游
-                            route_label = ROUTE_PRIMARY;
-                        } else if router_cfg.shadow_mode {
-                            // 影子模式:只打标,实际仍走主上游(灰度安全机制)
-                            route_label = ROUTE_SHADOW_SECONDARY;
-                        } else {
-                            route_label = ROUTE_SECONDARY;
-                            divert_to_secondary = true;
-                        }
+                        // TV 不做路由(2026-11-28):存疑请求不再引流次级上游,直接以
+                        // 503 拒答交还调用方,由 new-api 按渠道优先级走备选路线。
+                        // router 配置里的 secondary_* 与 shadow_mode 自此不再生效。
+                        tracing::info!(
+                            route = smart::ModerationRoute::Divert.as_str(),
+                            model = %decision.model_name,
+                            score = decision.score,
+                            raw_anomaly = decision.raw_anomaly,
+                            baseline_group = %decision.baseline_group,
+                            llm_reviewed = decision.llm_reviewed,
+                            "commercial router declined suspicious request"
+                        );
+                        let mut headers = moderation_debug.clone();
+                        append_extra_headers(&mut headers, &route_header(ROUTE_DECLINED));
+                        return Err(ApiError::moderation_declined(Some(moderation_format.as_str()))
+                            .with_extra_headers(headers));
                     }
                     smart::ModerationRoute::Allow => {
                         route_label = ROUTE_PRIMARY;
