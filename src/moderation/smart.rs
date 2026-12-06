@@ -235,13 +235,24 @@ pub async fn route_moderation(
     let divert_threshold = oneclass_cfg.divert_threshold;
     let block_threshold = oneclass_cfg.block_threshold.max(divert_threshold);
     let decision_score = score.normalized_anomaly;
+    // 短文本豁免:命中 gram 过少时分数没有统计意义,分数路由(R2/R4/灰区
+    // 送审)一律不触发,走 R5 主上游;阈值取 +INF 不可达(anomaly 越高越异常,
+    // ∈[-1,1] 永远够不着;注意不能取负的"不可达",那样所有分数都会越线)。词库
+    // 命中/强制前缀仍会送 glm 复核,复核出的 violation 照常生效。
+    let short_input = oneclass_cfg.short_text_min_features > 0
+        && score.hit_features < oneclass_cfg.short_text_min_features;
+    let (score_block_threshold, score_divert_threshold) = if short_input {
+        (f64::INFINITY, f64::INFINITY)
+    } else {
+        (block_threshold, divert_threshold)
+    };
 
     let mut llm_reviewed = false;
     let mut llm_result: Option<String> = None;
     let mut review_verdict: Option<ReviewVerdict> = None;
 
     // R2:形态极异常直接拦截,无需 glm 确认
-    if decision_score > block_threshold {
+    if decision_score > score_block_threshold {
         tracing::info!(
             model = %model_name,
             score = decision_score,
@@ -249,10 +260,11 @@ pub async fn route_moderation(
             baseline_group = %score.baseline_group,
             block_threshold,
             windows = score.window_count,
+            hit_features = score.hit_features,
             "oneclass route: block"
         );
         return Ok(Some(RouteDecision {
-            route: route_for_score(decision_score, block_threshold, divert_threshold),
+            route: route_for_score(decision_score, score_block_threshold, score_divert_threshold),
             score: decision_score,
             raw_anomaly: score.anomaly,
             baseline_group: score.baseline_group,
@@ -267,7 +279,13 @@ pub async fn route_moderation(
         }));
     }
 
-    if should_review(model_name, oneclass_cfg, keyword_hit, decision_score) {
+    if should_review(
+        model_name,
+        oneclass_cfg,
+        keyword_hit,
+        decision_score,
+        score_divert_threshold,
+    ) {
         // glm 复核:用截断文本;中段对准 oneclass 最异常窗(score_request
         // 已算出,这里直接复用,不重复打分),让复核优先看到最可疑区段。
         // keyword_hit=true 或灰区分数时无视采样策略强制送审:词库命中是
@@ -353,11 +371,11 @@ pub async fn route_moderation(
         Some(verdict) => route_after_review(
             verdict,
             decision_score,
-            block_threshold,
-            divert_threshold,
+            score_block_threshold,
+            score_divert_threshold,
             oneclass_cfg,
         ),
-        None => route_for_score(decision_score, block_threshold, divert_threshold),
+        None => route_for_score(decision_score, score_block_threshold, score_divert_threshold),
     };
     tracing::info!(
         model = %model_name,
@@ -368,6 +386,8 @@ pub async fn route_moderation(
         divert_threshold,
         block_threshold,
         windows = score.window_count,
+        hit_features = score.hit_features,
+        short_input,
         llm_reviewed,
         "oneclass route decision"
     );
@@ -461,15 +481,17 @@ fn should_review_model(model_name: &str, cfg: &crate::profile::OneClassConfig) -
 /// 灰区(divert 线 < score ≤ block 线)强制送审:降采样运营点下,未送审的
 /// 灰区流量会被 R4 按分数直接引流二级上游,而实测灰区大部分是正常客户的
 /// 边缘形态,必须经复核的高置信豁免逻辑放行,误切率才不随采样率上升。
+/// divert_threshold 为生效的存疑线(短文本豁免时不可达,即不因分数送审)。
 fn should_review(
     model_name: &str,
     cfg: &crate::profile::OneClassConfig,
     keyword_hit: bool,
     decision_score: f64,
+    divert_threshold: f64,
 ) -> bool {
     should_review_model(model_name, cfg)
         || keyword_hit
-        || decision_score > cfg.divert_threshold
+        || decision_score > divert_threshold
 }
 
 /// 三态边界(规格原文):
@@ -1614,13 +1636,119 @@ mod tests {
         cfg.block_threshold = -0.000137;
 
         // 灰区(divert < score < block):采样率为 0 也必须送审
-        assert!(should_review("gpt-6.1-sol", &cfg, false, -0.0005));
+        assert!(should_review("gpt-6.1-sol", &cfg, false, -0.0005, cfg.divert_threshold));
         // 正常带(score <= divert)且无词库命中:采样率 0 不送审
-        assert!(!should_review("gpt-6.1-sol", &cfg, false, -0.01));
+        assert!(!should_review("gpt-6.1-sol", &cfg, false, -0.01, cfg.divert_threshold));
         // 词库命中:无视采样率强制送审
-        assert!(should_review("gpt-6.1-sol", &cfg, true, -0.01));
+        assert!(should_review("gpt-6.1-sol", &cfg, true, -0.01, cfg.divert_threshold));
         // 恰好等于 divert 线不算灰区(与 route_for_score 的 > 语义一致)
-        assert!(!should_review("gpt-6.1-sol", &cfg, false, -0.0014));
+        assert!(!should_review("gpt-6.1-sol", &cfg, false, -0.0014, cfg.divert_threshold));
+    }
+
+    /// 短文本豁免端到端:「你好」只有 1 个命中 gram,质心权重贴 0 时分数越过
+    /// block 线,不得被分数拦截/切流;同样权重、证据充足(命中 gram 多)的
+    /// 长文本照常硬拦;short_text_min_features=0 关闭豁免后恢复按分数拦截。
+    #[tokio::test]
+    async fn short_text_is_exempted_from_score_routing() {
+        use super::{route_moderation, ModerationRoute};
+        use reqwest::Client;
+        use serde_json::{json, Value};
+        use std::collections::HashMap;
+        let root = std::env::temp_dir().join(format!(
+            "smart-short-text-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let grams: Vec<String> = std::iter::once("你好".to_string())
+            // 40 个互不相同的 2 字符 gram(模型只切 2-gram),拼接处的跨界 gram 不在词表
+            .chain((0..40).map(|i| format!("{}{}", (b'g' + i as u8 / 10) as char, i % 10)))
+            .collect();
+        // 质心加载时 L2 归一:放一个文本里永不出现的 "zz" 大权重项占住模长,
+        // 其余 gram 归一后仍是 1e-5 量级(对齐线上:普通 gram 权重远小于 1)。
+        let mut centroid: HashMap<String, Value> = grams
+            .iter()
+            .enumerate()
+            .map(|(i, _)| (i.to_string(), json!(0.00001)))
+            .collect();
+        centroid.insert(grams.len().to_string(), json!(1.0));
+        let model = json!({
+            "runtime_version": 2,
+            "window_chars": 8000,
+            "ngram_range": [2, 2],
+            "lowercase": true,
+            "vocab": grams.iter().cloned().chain(["zz".to_string()]).collect::<Vec<_>>(),
+            "centroid": centroid,
+        });
+        let long_text: String = grams.iter().map(|g| g.as_str()).collect();
+        assert_eq!(long_text.chars().count(), 82);
+
+        let run = |profile: &str, min_features: usize, text: &str| {
+            let root = root.clone();
+            let profile = profile.to_string();
+            let text = text.to_string();
+            let model = &model;
+            async move {
+                let profile_dir = root
+                    .join("configs")
+                    .join("mod_profiles")
+                    .join(&profile);
+                std::fs::create_dir_all(&profile_dir).expect("profile dir");
+                let write = |name: &str, body: String| {
+                    std::fs::write(profile_dir.join(name), body).expect("write profile file");
+                };
+                write(
+                    "profile.json",
+                    json!({"oneclass": {
+                        "block_threshold": -0.000137,
+                        "divert_threshold": -0.0014,
+                        "short_text_min_features": min_features,
+                    }})
+                    .to_string(),
+                );
+                write("oneclass_model.json", model.to_string());
+                let cfg = json!({"enabled": true, "profile": profile});
+                let decision = route_moderation(
+                    &text,
+                    "gpt-6.1-sol",
+                    &cfg,
+                    &root,
+                    &Client::new(),
+                    &HashMap::new(),
+                    false,
+                )
+                .await
+                .expect("route")
+                .expect("oneclass decision");
+                assert!(!decision.llm_reviewed, "zero review rate: no network");
+                (decision.route, decision.raw_anomaly, decision.llm_reviewed)
+            }
+        };
+        let allow = ModerationRoute::Allow;
+        let block = ModerationRoute::Block;
+
+        // 短文本:分数越过 block 线(-1e-5 > -1.37e-4),豁免放行主上游
+        let (route, anomaly, _) = run("exempt", 20, "你好").await;
+        assert_eq!(route, allow);
+        assert!(anomaly > -0.000137, "anomaly {anomaly} is above the block line");
+
+        // 证据充足的长文本,同样贴 0 的分数:照常硬拦(行为不变)
+        let (route, anomaly, _) = run("exempt", 20, &long_text).await;
+        assert_eq!(route, block);
+        assert!(anomaly > -0.000137);
+
+        // 命中数恰好等于豁免线不算短文本(< 语义)
+        let exactly: String = grams.iter().take(20).map(|g| g.as_str()).collect();
+        let (route, ..) = run("exempt", 20, &exactly).await;
+        assert_eq!(route, block);
+
+        // 0 = 关闭豁免,恢复按分数拦截
+        let (route, ..) = run("noexempt", 0, "你好").await;
+        assert_eq!(route, block);
+
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
@@ -1690,3 +1818,4 @@ mod tests {
         }
     }
 }
+

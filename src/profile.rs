@@ -328,6 +328,12 @@ pub struct OneClassConfig {
     /// - "block": fail-closed 拦截
     #[serde(default = "default_oneclass_review_unparseable_policy")]
     pub review_unparseable_policy: String,
+    /// 短文本豁免线:最异常窗命中的特征(gram)数低于此值即视为短文本,
+    /// 分数不参与硬拦/切流(放行主上游)。短文本只有寥寥几个 gram,sim 没有
+    /// 平均效应,贴着 0 的权重就会越过 block 线(「你好」「好的」误拦)。
+    /// 词库命中/强制前缀的 glm 复核不受影响。默认 20;0 = 关闭豁免。
+    #[serde(default = "default_oneclass_short_text_min_features")]
+    pub short_text_min_features: usize,
 }
 
 impl Default for OneClassConfig {
@@ -343,6 +349,7 @@ impl Default for OneClassConfig {
             review_violation_block_conf: default_oneclass_review_violation_block_conf(),
             review_cleared_gray_conf: default_oneclass_review_cleared_gray_conf(),
             review_unparseable_policy: default_oneclass_review_unparseable_policy(),
+            short_text_min_features: default_oneclass_short_text_min_features(),
         }
     }
 }
@@ -777,6 +784,9 @@ fn default_oneclass_review_cleared_gray_conf() -> f64 {
 }
 fn default_oneclass_review_unparseable_policy() -> String {
     "self".to_string()
+}
+fn default_oneclass_short_text_min_features() -> usize {
+    20
 }
 fn default_true() -> bool {
     true

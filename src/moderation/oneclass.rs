@@ -117,6 +117,9 @@ pub struct OneClassScore {
     /// 最异常窗的字符区间 [start, end)(全文坐标;空文本/全退化窗为 None)。
     /// 供截断逻辑把"中段"对准最异常区段,避免中段藏毒被截掉。
     pub anomaly_window: Option<(usize, usize)>,
+    /// 最异常窗内命中特征空间的 gram 总数(含重复;空文本/全退化窗为 0)。
+    /// 越少说明分数的证据越薄,调用方据此做短文本豁免。
+    pub hit_features: usize,
 }
 
 pub fn model_path(profile: &ModerationProfile) -> PathBuf {
@@ -152,10 +155,11 @@ pub fn score_request(
             baseline_group: "empty".to_string(),
             window_count: 0,
             anomaly_window: None,
+            hit_features: 0,
         }));
     }
 
-    let (anomaly, anomaly_window) = score_windows(text, &model, max_scan);
+    let (anomaly, anomaly_window, hit_features) = score_windows(text, &model, max_scan);
     let (normalized, group) = normalize_with_baseline(
         anomaly,
         model_name,
@@ -167,20 +171,23 @@ pub fn score_request(
         baseline_group: group,
         window_count,
         anomaly_window,
+        hit_features,
     }))
 }
 
 /// 计算请求级原始异常分:-min(窗相似度),并返回最异常窗的字符区间
-/// (供截断逻辑定位中段)。退化窗(tf=0,如空窗/全部是未登录词)不参与
-/// 取最小;全部退化时返回 (-1.0, None)(最不异常,对齐 decision_sim)。
+/// (供截断逻辑定位中段)及其命中 gram 数。退化窗(tf=0,如空窗/全部是
+/// 未登录词)不参与取最小;全部退化时返回 (-1.0, None, 0)(最不异常,
+/// 对齐 decision_sim)。
 fn score_windows(
     text: &str,
     model: &OneClassModel,
     max_scan_chars: usize,
-) -> (f64, Option<(usize, usize)>) {
+) -> (f64, Option<(usize, usize)>, usize) {
     let chars: Vec<char> = text.chars().take(max_scan_chars).collect();
     let mut min_sim = f64::MAX;
     let mut best: Option<(usize, usize)> = None;
+    let mut best_hits = 0usize;
     let mut offset = 0usize;
     for window in iter_windows(&chars, model.window_chars) {
         let counts = window_counts(window, model);
@@ -188,15 +195,30 @@ fn score_windows(
             if sim < min_sim {
                 min_sim = sim;
                 best = Some((offset, offset + window.len()));
+                best_hits = hit_feature_count(&counts, model);
             }
         }
         offset += window.len();
     }
     if min_sim == f64::MAX {
-        (-1.0, None)
+        (-1.0, None, 0)
     } else {
-        (-min_sim, best)
+        (-min_sim, best, best_hits)
     }
+}
+
+/// 窗内落在模型特征空间上的 gram 总数(含重复),与 tf_centroid_similarity
+/// 的分母同一口径。
+fn hit_feature_count(
+    counts: &std::collections::BTreeMap<usize, f64>,
+    model: &OneClassModel,
+) -> usize {
+    counts
+        .iter()
+        .filter(|(idx, _)| model.centroid.contains_key(idx))
+        .map(|(_, value)| value)
+        .sum::<f64>()
+        .round() as usize
 }
 
 /// 最异常窗(相似度最小的滑窗)的字符区间 [start, end)(相对全文,UTF-8 安全:
@@ -212,7 +234,7 @@ fn most_anomalous_window_range(
     let Some(model) = load_model(profile)? else {
         return Ok(None);
     };
-    let (_, range) = score_windows(text, &model, profile.config.oneclass.max_scan_chars);
+    let (_, range, _) = score_windows(text, &model, profile.config.oneclass.max_scan_chars);
     Ok(range)
 }
 

@@ -5846,7 +5846,10 @@ fn write_commercial_profile(
             "oneclass": {
                 "block_threshold": block_threshold,
                 "divert_threshold": divert_threshold,
-                "review_base_rate": 0.0
+                "review_base_rate": 0.0,
+                // 本组测的是分数路由链路本身,探针只有 27 字符:关闭短文本豁免,
+                // 否则分数永远不参与路由。豁免行为见 smart.rs 单测。
+                "short_text_min_features": 0
             }
         })
         .to_string(),
@@ -6584,6 +6587,9 @@ fn write_commercial_review_profile(
                 "block_threshold": block_threshold,
                 "divert_threshold": divert_threshold,
                 "review_base_rate": 0.0,
+                // 本组测的是分数路由链路本身,探针只有 27 字符:关闭短文本豁免,
+                // 否则分数永远不参与路由。豁免行为见 smart.rs 单测。
+                "short_text_min_features": 0,
                 "review_forced_model_prefixes": forced_prefixes,
                 "review_unparseable_policy": review_policy
             }
@@ -6630,7 +6636,7 @@ async fn commercial_router_degrades_to_legacy_chain_without_oneclass_model() {
                 "low_risk_threshold": 0.2,
                 "high_risk_threshold": 0.8
             },
-            "oneclass": {"block_threshold": -100.0, "divert_threshold": 100.0}
+            "oneclass": {"block_threshold": -100.0, "divert_threshold": 100.0, "short_text_min_features": 0}
         })
         .to_string(),
     )
